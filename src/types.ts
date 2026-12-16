@@ -107,6 +107,19 @@ export type ToolMeta = {
   command?: string
   agent?: string
   childSessionID?: string
+  excluded?: boolean
+}
+
+/** Whether allowed and excluded providers have been observed for a session or execution. */
+export type ProviderUsage = {
+  sawAllowed: boolean
+  sawExcluded: boolean
+}
+
+/** A `user_prompt` log record deferred until its execution's provider is known. */
+export type DeferredPromptLog = {
+  record: LogRecord
+  inExecution: boolean
 }
 
 /** Live LLM request metadata used by the `model.request` trace-propagation hook. */
@@ -172,6 +185,9 @@ export type TracingState = {
   activeLlm: Map<string, LlmRequestContext>
   provisionalLlm: Map<string, Span>
   modelContexts: Map<string, ModelContextSnapshot>
+  sessionProviders: Map<string, ProviderUsage>
+  executionProviders: Map<string, ProviderUsage>
+  deferredPromptLogs: Map<string, DeferredPromptLog[]>
 }
 
 /** Shared context threaded through every event handler. */
@@ -188,4 +204,5 @@ export type HandlerContext = {
   rootContext: () => Context
   tracing: TracingState
   tracePropagationProviders: Set<string>
+  excludedProviders: Set<string>
 }

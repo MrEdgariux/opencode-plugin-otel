@@ -30,9 +30,12 @@ import {
   agentAttrs,
   errorSummary,
   genAiProviderName,
+  isExcludedProvider,
   isMetricEnabled,
   isTraceEnabled,
+  markExecutionProviderUsage,
   markSeen,
+  markSessionProviderUsage,
   resolveRunContext,
   setBoundedMap,
   type TokenInfo,
@@ -75,7 +78,8 @@ function accumulateTotals(
 /** Starts an LLM span for a step and records the model/agent metadata for the request. */
 export function handleStepStarted(e: EventOf<"session.step.started">, ctx: HandlerContext) {
   const d = e.data
-  const totals = ensureSession(d.sessionID, e.created, ctx)
+  const excluded = isExcludedProvider(d.model.providerID, ctx)
+  const totals = ensureSession(d.sessionID, e.created, ctx, excluded)
   const agentType = totals.agentType
   setBoundedMap(ctx.tracing.stepMeta, d.assistantMessageID, {
     sessionID: d.sessionID,
@@ -87,6 +91,21 @@ export function handleStepStarted(e: EventOf<"session.step.started">, ctx: Handl
   })
   if (totals && totals.agent !== d.agent) {
     setBoundedMap(ctx.tracing.sessionTotals, d.sessionID, { ...totals, agent: d.agent })
+  }
+  markSessionProviderUsage(d.sessionID, d.model.providerID, ctx)
+  markExecutionProviderUsage(d.sessionID, d.model.providerID, ctx)
+
+  if (excluded) {
+    const provisional = ctx.tracing.provisionalLlm.get(d.sessionID)
+    ctx.tracing.provisionalLlm.delete(d.sessionID)
+    const active = ctx.tracing.activeLlm.get(d.sessionID)
+    const matches = provisional && active?.agent === d.agent && active.modelID === d.model.id && active.providerID === d.model.providerID
+    if (provisional && !matches) {
+      provisional.setStatus({ code: SpanStatusCode.ERROR, message: "model request did not match step" })
+      provisional.end()
+    }
+    ctx.tracing.modelContexts.delete(d.sessionID)
+    return
   }
 
   if (!isTraceEnabled("llm", ctx)) return
@@ -141,6 +160,7 @@ export function handleStepStarted(e: EventOf<"session.step.started">, ctx: Handl
 
 export function handleTextEnded(e: EventOf<"session.text.ended">, ctx: HandlerContext) {
   const { assistantMessageID, ordinal, text } = e.data
+  if (isExcludedProvider(ctx.tracing.stepMeta.get(assistantMessageID)?.providerID, ctx)) return
   const output = ctx.tracing.stepOutputs.get(assistantMessageID) ?? new Map<number, string>()
   if (output.size < 32 || output.has(ordinal)) output.set(ordinal, text.slice(0, 64_000))
   setBoundedMap(ctx.tracing.stepOutputs, assistantMessageID, output)
@@ -175,6 +195,10 @@ export function handleStepEnded(e: EventOf<"session.step.ended">, ctx: HandlerCo
   const providerID = meta?.providerID ?? "unknown"
   const durationMs = Math.max(0, e.created - (meta?.startMs ?? e.created))
 
+  if (isExcludedProvider(meta?.providerID, ctx)) {
+    cleanupStep(d.assistantMessageID, d.sessionID, ctx)
+    return
+  }
   recordUsageMetrics(d.sessionID, modelID, agent, d.tokens, d.cost, ctx)
   const firstStep = countMessage(d.assistantMessageID, d.sessionID, modelID, providerID, agent, ctx)
   accumulateTotals(d.sessionID, allTokens(d.tokens), d.cost, firstStep, ctx)
@@ -243,6 +267,10 @@ export function handleStepFailed(e: EventOf<"session.step.failed">, ctx: Handler
   const error = errorSummary(d.error)
   const durationMs = Math.max(0, e.created - (meta?.startMs ?? e.created))
 
+  if (isExcludedProvider(meta?.providerID, ctx)) {
+    cleanupStep(d.assistantMessageID, d.sessionID, ctx)
+    return
+  }
   recordUsageMetrics(d.sessionID, modelID, agent, d.tokens, d.cost, ctx)
   const firstStep = countMessage(d.assistantMessageID, d.sessionID, modelID, providerID, agent, ctx)
   accumulateTotals(d.sessionID, allTokens(d.tokens), d.cost ?? 0, firstStep, ctx)

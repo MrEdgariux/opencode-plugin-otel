@@ -162,6 +162,9 @@ export function makeTracingState(): TracingState {
     activeLlm: new Map(),
     provisionalLlm: new Map(),
     modelContexts: new Map(),
+    sessionProviders: new Map(),
+    executionProviders: new Map(),
+    deferredPromptLogs: new Map(),
   }
 }
 
@@ -201,6 +204,7 @@ export function makeCtx(
   logsEnabled = true,
   extraCommonAttrs: Record<string, string> = {},
   combineReasoningTokens = false,
+  excludedProviders: string[] = [],
 ): MockContext {
   const session = makeCounter()
   const token = makeCounter()
@@ -251,6 +255,7 @@ export function makeCtx(
     rootContext: () => ROOT_CONTEXT,
     tracing: makeTracingState(),
     tracePropagationProviders: new Set(),
+    excludedProviders: new Set(excludedProviders),
   }
 
   return {

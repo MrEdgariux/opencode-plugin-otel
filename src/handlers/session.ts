@@ -1,4 +1,4 @@
-import { SeverityNumber } from "@opentelemetry/api-logs"
+import { SeverityNumber, type LogRecord } from "@opentelemetry/api-logs"
 import { SpanStatusCode } from "@opentelemetry/api"
 import {
   AGENT_NAME,
@@ -12,18 +12,51 @@ import {
 } from "@arizeai/openinference-semantic-conventions"
 import type { EventOf, HandlerContext, SessionAgentType, SessionTotals } from "../types.ts"
 import {
+  activeProviderIDForSession,
   agentAttrs,
   errorSummary,
+  isExcludedOnlySession,
+  isExcludedProvider,
   isMetricEnabled,
   isTraceEnabled,
   markSeen,
   modelRef,
   resolveSubagentTraceContext,
+  sessionProviderUsage,
   setBoundedMap,
   totalTokens,
 } from "../util.ts"
 
 const OPENINFERENCE_SPAN_KIND = SemanticConventions.OPENINFERENCE_SPAN_KIND
+
+function deferPromptLog(sessionID: string, record: LogRecord, inExecution: boolean, ctx: HandlerContext) {
+  const entries = ctx.tracing.deferredPromptLogs.get(sessionID) ?? []
+  if (entries.length < 100) entries.push({ record, inExecution })
+  setBoundedMap(ctx.tracing.deferredPromptLogs, sessionID, entries)
+}
+
+function promoteDeferredPromptLogs(sessionID: string, ctx: HandlerContext) {
+  const entries = ctx.tracing.deferredPromptLogs.get(sessionID)
+  if (!entries) return
+  setBoundedMap(ctx.tracing.deferredPromptLogs, sessionID, entries.map((entry) => ({ record: entry.record, inExecution: true })))
+}
+
+function flushDeferredPromptLogs(sessionID: string, ctx: HandlerContext, discardActive: boolean) {
+  const entries = ctx.tracing.deferredPromptLogs.get(sessionID)
+  if (!entries) return
+  const pending = entries.filter((entry) => !entry.inExecution)
+  for (const entry of entries) {
+    if (entry.inExecution && !discardActive) ctx.emitLog(entry.record)
+  }
+  if (pending.length > 0) setBoundedMap(ctx.tracing.deferredPromptLogs, sessionID, pending)
+  else ctx.tracing.deferredPromptLogs.delete(sessionID)
+}
+
+function isExcludedOnlyExecution(sessionID: string, ctx: HandlerContext): boolean {
+  if (ctx.excludedProviders.size === 0) return false
+  const usage = ctx.tracing.executionProviders.get(sessionID)
+  return usage?.sawExcluded === true && !usage.sawAllowed
+}
 
 export function handlePromptEnqueued(e: EventOf<"session.inbox.enqueued">, ctx: HandlerContext, capturePrompt: boolean) {
   const { sessionID, inboxID, item } = e.data
@@ -45,7 +78,7 @@ export function handlePromptEnqueued(e: EventOf<"session.inbox.enqueued">, ctx: 
     setBoundedMap(ctx.tracing.pendingPrompts, sessionID, queue)
   }
   const totals = ctx.tracing.sessionTotals.get(sessionID)
-  ctx.emitLog({
+  const record: LogRecord = {
     severityNumber: SeverityNumber.INFO,
     severityText: "INFO",
     timestamp: e.created,
@@ -61,11 +94,16 @@ export function handlePromptEnqueued(e: EventOf<"session.inbox.enqueued">, ctx: 
       delivery: item.delivery,
       ...ctx.commonAttrs,
     },
-  })
+  }
+  if (ctx.excludedProviders.size === 0) {
+    ctx.emitLog(record)
+    return
+  }
+  deferPromptLog(sessionID, record, item.delivery === "steer" && ctx.tracing.activeExecutions.has(sessionID), ctx)
 }
 
-function countSession(sessionID: string, isSubagent: boolean, ctx: HandlerContext) {
-  if (ctx.tracing.countedSessions.has(sessionID)) return
+function countSession(sessionID: string, isSubagent: boolean, ctx: HandlerContext, suppress = false) {
+  if (ctx.tracing.countedSessions.has(sessionID) || suppress) return
   markSeen(ctx.tracing.countedSessions, sessionID)
   if (isMetricEnabled("session.count", ctx)) {
     ctx.instruments.sessionCounter.add(1, {
@@ -82,11 +120,14 @@ function countSession(sessionID: string, isSubagent: boolean, ctx: HandlerContex
  * pre-existing session resumed with `opencode run`) never emits `session.created`;
  * the first event we observe for it initializes and counts the session lazily.
  */
-export function ensureSession(sessionID: string, at: number, ctx: HandlerContext): SessionTotals {
+export function ensureSession(sessionID: string, at: number, ctx: HandlerContext, suppressSessionCount = false): SessionTotals {
   const existing = ctx.tracing.sessionTotals.get(sessionID)
-  if (existing) return existing
   const identity = ctx.tracing.sessionIdentity.get(sessionID)
-  countSession(sessionID, identity?.agentType === "subagent", ctx)
+  if (existing) {
+    countSession(sessionID, identity?.agentType === "subagent", ctx, suppressSessionCount)
+    return existing
+  }
+  countSession(sessionID, identity?.agentType === "subagent", ctx, suppressSessionCount)
   const totals: SessionTotals = {
     startMs: identity?.startMs ?? at,
     tokens: identity?.tokens ?? 0,
@@ -160,7 +201,7 @@ export function handleSessionCreated(e: EventOf<"session.created">, ctx: Handler
       "session.id": d.sessionID,
       is_subagent: isSubagent,
       ...agentAttrs(agent, agentType),
-      ...(d.model ? { model: modelRef(d.model) } : {}),
+      ...(d.model && !isExcludedProvider(d.model.providerID, ctx) ? { model: modelRef(d.model) } : {}),
       ...ctx.commonAttrs,
     },
   })
@@ -179,11 +220,14 @@ export function handleAgentSelected(e: EventOf<"session.agent.selected">, ctx: H
 export function handleExecutionStarted(e: EventOf<"session.execution.started">, ctx: HandlerContext) {
   const sessionID = e.data.sessionID
   markSeen(ctx.tracing.activeExecutions, sessionID)
-  const totals = ensureSession(sessionID, e.created, ctx)
+  const suppressCount = ctx.excludedProviders.size > 0 && !sessionProviderUsage(sessionID, ctx)?.sawAllowed
+  const totals = ensureSession(sessionID, e.created, ctx, suppressCount)
   const queue = ctx.tracing.pendingPrompts.get(sessionID)
   const pendingPrompt = queue?.shift()
   if (queue?.length === 0) ctx.tracing.pendingPrompts.delete(sessionID)
   if (pendingPrompt) setBoundedMap(ctx.tracing.activePrompts, sessionID, pendingPrompt)
+  setBoundedMap(ctx.tracing.executionProviders, sessionID, { sawAllowed: false, sawExcluded: false })
+  promoteDeferredPromptLogs(sessionID, ctx)
 
   if (!isTraceEnabled("session", ctx)) return
 
@@ -203,7 +247,7 @@ export function handleExecutionStarted(e: EventOf<"session.execution.started">, 
         [AGENT_NAME]: totals?.agent ?? "unknown",
         "agent.type": totals?.agentType ?? "primary",
         "session.is_subagent": isSubagent,
-        ...(promptText
+        ...(promptText && ctx.excludedProviders.size === 0
           ? {
               [INPUT_VALUE]: promptText,
               [INPUT_MIME_TYPE]: MimeType.TEXT,
@@ -245,33 +289,46 @@ export function handleExecutionEnded(
 
   sweepExecution(sessionID, ctx)
 
+  const excludedOnly = isExcludedOnlyExecution(sessionID, ctx)
   const span = ctx.tracing.runSpans.get(sessionID)
   if (span) {
-    if (totals) {
-      span.setAttributes({
-        [AGENT_NAME]: totals.agent,
-        "agent.type": totals.agentType,
-        "session.total_tokens": totals.tokens,
-        "session.total_cost_usd": totals.cost,
-        "session.total_messages": totals.messages,
-      })
+    if (!excludedOnly) {
+      if (totals) {
+        span.setAttributes({
+          [AGENT_NAME]: totals.agent,
+          "agent.type": totals.agentType,
+          "session.total_tokens": totals.tokens,
+          "session.total_cost_usd": totals.cost,
+          "session.total_messages": totals.messages,
+        })
+      }
+      if (ctx.excludedProviders.size > 0) {
+        const promptText = ctx.tracing.activePrompts.get(sessionID)?.text
+        if (promptText) {
+          span.setAttributes({
+            [INPUT_VALUE]: promptText,
+            [INPUT_MIME_TYPE]: MimeType.TEXT,
+            [LLM_INPUT_MESSAGES]: JSON.stringify([{ role: "user", content: promptText }]),
+          })
+        }
+      }
+      if (outcome.type === "failed") {
+        const message = errorSummary(outcome.error)
+        span.setStatus({ code: SpanStatusCode.ERROR, message })
+        span.setAttribute("error", message)
+      } else if (outcome.type === "interrupted") {
+        span.setAttribute("session.interrupted_reason", outcome.reason)
+        span.setStatus({ code: SpanStatusCode.OK })
+      } else {
+        span.setStatus({ code: SpanStatusCode.OK })
+      }
+      span.end(e.created)
     }
-    if (outcome.type === "failed") {
-      const message = errorSummary(outcome.error)
-      span.setStatus({ code: SpanStatusCode.ERROR, message })
-      span.setAttribute("error", message)
-    } else if (outcome.type === "interrupted") {
-      span.setAttribute("session.interrupted_reason", outcome.reason)
-      span.setStatus({ code: SpanStatusCode.OK })
-    } else {
-      span.setStatus({ code: SpanStatusCode.OK })
-    }
-    span.end(e.created)
     ctx.tracing.runSpans.delete(sessionID)
     ctx.tracing.runSpanContexts.delete(sessionID)
   }
 
-  if (outcome.type === "failed") {
+  if (outcome.type === "failed" && !excludedOnly) {
     const message = errorSummary(outcome.error)
     ctx.emitLog({
       severityNumber: SeverityNumber.ERROR,
@@ -289,6 +346,8 @@ export function handleExecutionEnded(
     })
     void ctx.log("error", "otel: session.error", { sessionID, error: message })
   }
+  flushDeferredPromptLogs(sessionID, ctx, excludedOnly)
+  ctx.tracing.executionProviders.delete(sessionID)
 }
 
 /** Handles `session.status` idle and retry diagnostics. */
@@ -302,6 +361,11 @@ export function handleSessionStatus(e: EventOf<"session.status">, ctx: HandlerCo
 }
 
 export function handleRetryScheduled(e: EventOf<"session.retry.scheduled">, ctx: HandlerContext) {
+  if (ctx.excludedProviders.size > 0) {
+    const providerID = ctx.tracing.stepMeta.get(e.data.assistantMessageID)?.providerID
+      ?? activeProviderIDForSession(e.data.sessionID, ctx)
+    if (isExcludedProvider(providerID, ctx) || isExcludedOnlySession(e.data.sessionID, ctx)) return
+  }
   if (isMetricEnabled("retry.count", ctx)) {
     ctx.instruments.retryCounter.add(1, { ...ctx.commonAttrs, "session.id": e.data.sessionID })
   }
@@ -318,7 +382,9 @@ export function handleSessionIdle(e: EventOf<"session.idle">, ctx: HandlerContex
  */
 export function handleUsageUpdated(e: EventOf<"session.usage.updated">, ctx: HandlerContext) {
   const { sessionID, cost, tokens } = e.data
-  const existing = ensureSession(sessionID, e.created, ctx)
+  const suppressCount = ctx.excludedProviders.size > 0 && !sessionProviderUsage(sessionID, ctx)?.sawAllowed
+  const existing = ensureSession(sessionID, e.created, ctx, suppressCount)
+  if (ctx.excludedProviders.size > 0 && sessionProviderUsage(sessionID, ctx)?.sawExcluded) return
   const next: SessionTotals = {
     ...existing,
     tokens: totalTokens(tokens) + (tokens.cache?.read ?? 0) + (tokens.cache?.write ?? 0),
@@ -336,6 +402,8 @@ export function handleUsageUpdated(e: EventOf<"session.usage.updated">, ctx: Han
 export function finalizeSession(sessionID: string, ctx: HandlerContext) {
   const totals = ctx.tracing.sessionTotals.get(sessionID)
   if (!totals) {
+    flushDeferredPromptLogs(sessionID, ctx, isExcludedOnlyExecution(sessionID, ctx))
+    ctx.tracing.executionProviders.delete(sessionID)
     sweepExecution(sessionID, ctx)
     return
   }
@@ -357,19 +425,23 @@ export function finalizeSession(sessionID: string, ctx: HandlerContext) {
   ctx.tracing.activePrompts.delete(sessionID)
   ctx.tracing.activeExecutions.delete(sessionID)
 
+  const excludedOnly = ctx.excludedProviders.size > 0 && isExcludedOnlySession(sessionID, ctx)
+  flushDeferredPromptLogs(sessionID, ctx, excludedOnly || isExcludedOnlyExecution(sessionID, ctx))
+  ctx.tracing.executionProviders.delete(sessionID)
+
   const attrs = { ...ctx.commonAttrs, "session.id": sessionID }
   const durationMs = Date.now() - totals.startMs
-  if (isMetricEnabled("session.duration", ctx)) {
+  if (!excludedOnly && isMetricEnabled("session.duration", ctx)) {
     ctx.instruments.sessionDurationHistogram.record(durationMs, attrs)
   }
-  if (isMetricEnabled("session.token.total", ctx)) {
+  if (!excludedOnly && isMetricEnabled("session.token.total", ctx)) {
     ctx.instruments.sessionTokenHistogram.record(totals.tokens, attrs)
   }
-  if (isMetricEnabled("session.cost.total", ctx)) {
+  if (!excludedOnly && isMetricEnabled("session.cost.total", ctx)) {
     ctx.instruments.sessionCostHistogram.record(totals.cost, attrs)
   }
 
-  ctx.emitLog({
+  if (!excludedOnly) ctx.emitLog({
     severityNumber: SeverityNumber.INFO,
     severityText: "INFO",
     timestamp: Date.now(),

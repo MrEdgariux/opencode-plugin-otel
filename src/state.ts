@@ -21,6 +21,7 @@ export function configKey(config: PluginConfig): string {
     disabledMetrics: [...config.disabledMetrics].sort(),
     disabledTraces: [...config.disabledTraces].sort(),
     tracePropagationProviders: [...config.tracePropagationProviders].sort(),
+    excludedProviders: [...config.excludedProviders].sort(),
     logLevel: undefined,
   })
   return createHash("sha256").update(normalized).digest("hex")
@@ -133,6 +134,9 @@ export function acquireTracingState(): TracingState {
       activeLlm: new Map(),
       provisionalLlm: new Map(),
       modelContexts: new Map(),
+      sessionProviders: new Map(),
+      executionProviders: new Map(),
+      deferredPromptLogs: new Map(),
     }
     g[TRACING_KEY] = state
   }

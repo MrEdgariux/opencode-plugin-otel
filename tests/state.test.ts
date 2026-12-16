@@ -27,6 +27,14 @@ describe("multi-location telemetry", () => {
     }
   })
 
+  test("distinguishes configurations by excluded providers", () => {
+    const first = loadConfig({ enabled: true, excludedProviders: ["openrouter"] })
+    const second = loadConfig({ enabled: true, excludedProviders: ["anthropic"] })
+    const same = loadConfig({ enabled: true, excludedProviders: ["openrouter"] })
+    expect(configKey(first)).not.toBe(configKey(second))
+    expect(configKey(first)).toBe(configKey(same))
+  })
+
   test("attributes observed sessions to their own projects", async () => {
     const { ctx } = makeCtx()
     const base: HandlerContext = { ...ctx, commonAttrs: { team: "platform" } }

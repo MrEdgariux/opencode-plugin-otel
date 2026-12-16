@@ -1,15 +1,22 @@
 import { SeverityNumber } from "@opentelemetry/api-logs"
 import type { EventOf, HandlerContext } from "../types.ts"
-import { agentAttrs, getSessionAgentMeta, setBoundedMap } from "../util.ts"
+import { activeProviderIDForSession, agentAttrs, getSessionAgentMeta, isExcludedOnlySession, isExcludedProvider, setBoundedMap } from "../util.ts"
+
+function isExcludedPermission(sessionID: string, ctx: HandlerContext): boolean {
+  if (ctx.excludedProviders.size === 0) return false
+  return isExcludedProvider(activeProviderIDForSession(sessionID, ctx), ctx) || isExcludedOnlySession(sessionID, ctx)
+}
 
 /** Stores an answered permission prompt for correlation when the reply arrives. */
 export function handlePermissionAsked(e: EventOf<"permission.asked">, ctx: HandlerContext) {
   const d = e.data
-  setBoundedMap(ctx.tracing.pendingPermissions, d.id, {
-    action: d.action,
-    resources: d.resources,
-    sessionID: d.sessionID,
-  })
+  if (!isExcludedPermission(d.sessionID, ctx)) {
+    setBoundedMap(ctx.tracing.pendingPermissions, d.id, {
+      action: d.action,
+      resources: d.resources,
+      sessionID: d.sessionID,
+    })
+  }
   void ctx.log("debug", "otel: permission asked", {
     requestID: d.id,
     sessionID: d.sessionID,
@@ -22,6 +29,7 @@ export function handlePermissionReplied(e: EventOf<"permission.replied">, ctx: H
   const d = e.data
   const pending = ctx.tracing.pendingPermissions.get(d.requestID)
   ctx.tracing.pendingPermissions.delete(d.requestID)
+  if (isExcludedPermission(d.sessionID, ctx)) return
   const decision = d.reply === "reject" ? "reject" : "accept"
   const { agentName, agentType } = getSessionAgentMeta(d.sessionID, ctx)
 

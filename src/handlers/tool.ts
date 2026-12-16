@@ -16,9 +16,11 @@ import {
 } from "@arizeai/openinference-semantic-conventions"
 import type { EventOf, HandlerContext } from "../types.ts"
 import {
+  activeProviderIDForSession,
   agentAttrs,
   errorSummary,
   getSessionAgentMeta,
+  isExcludedProvider,
   isMetricEnabled,
   isTraceEnabled,
   resolveStepContext,
@@ -31,6 +33,13 @@ const SHELL_TOOL_RE = /(^|\.)(bash|shell)$/i
 
 type ToolContent = { type: "text"; text: string } | { type: "file"; uri: string; mime: string; name?: string }
 
+function isToolStepExcluded(assistantMessageID: string, sessionID: string, ctx: HandlerContext): boolean {
+  if (ctx.excludedProviders.size === 0) return false
+  const providerID = ctx.tracing.stepMeta.get(assistantMessageID)?.providerID
+    ?? activeProviderIDForSession(sessionID, ctx)
+  return isExcludedProvider(providerID, ctx)
+}
+
 /** Records the tool name for correlation with its execution and terminal events. */
 export function handleToolInputStarted(e: EventOf<"session.tool.input.started">, ctx: HandlerContext) {
   const d = e.data
@@ -39,6 +48,7 @@ export function handleToolInputStarted(e: EventOf<"session.tool.input.started">,
     assistantMessageID: d.assistantMessageID,
     tool: d.name,
     startMs: e.created,
+    ...(isToolStepExcluded(d.assistantMessageID, d.sessionID, ctx) ? { excluded: true } : {}),
   })
 }
 
@@ -47,14 +57,17 @@ export function handleToolCalled(e: EventOf<"session.tool.called">, ctx: Handler
   const d = e.data
   const meta = ctx.tracing.toolMeta.get(d.id)
   if (!meta) return
+  const excluded = meta.excluded === true || isToolStepExcluded(d.assistantMessageID, d.sessionID, ctx)
   const isSubagent = meta.tool === "subagent"
   setBoundedMap(ctx.tracing.toolMeta, d.id, {
     ...meta,
     startMs: e.created,
     executionStarted: true,
-    ...(isSubagent && typeof d.input["agent"] === "string" ? { agent: d.input["agent"] } : {}),
-    ...(typeof d.input["command"] === "string" ? { command: d.input["command"] } : {}),
+    ...(excluded ? { excluded: true, command: undefined, agent: undefined } : {}),
+    ...(!excluded && isSubagent && typeof d.input["agent"] === "string" ? { agent: d.input["agent"] } : {}),
+    ...(!excluded && typeof d.input["command"] === "string" ? { command: d.input["command"] } : {}),
   })
+  if (excluded) return
 
   if (!isTraceEnabled("tool", ctx)) return
   if (isSubagent) startSubagentSpan(d.id, ctx)
@@ -129,7 +142,7 @@ function startSubagentSpan(callID: string, ctx: HandlerContext) {
 
 function linkSubagent(callID: string, childID: unknown, ctx: HandlerContext) {
   const meta = ctx.tracing.toolMeta.get(callID)
-  if (typeof childID !== "string" || meta?.tool !== "subagent" || ctx.tracing.consumedSubagentDispatches.has(callID)) return
+  if (typeof childID !== "string" || meta?.tool !== "subagent" || meta.excluded || ctx.tracing.consumedSubagentDispatches.has(callID)) return
   setBoundedMap(ctx.tracing.toolMeta, callID, { ...meta, childSessionID: childID })
   startSubagentSpan(callID, ctx)
   const span = ctx.tracing.toolSpans.get(callID)
@@ -167,6 +180,7 @@ function finishTool(
 ) {
   const meta = ctx.tracing.toolMeta.get(callID)
   ctx.tracing.toolMeta.delete(callID)
+  if (meta?.excluded) return
   const tool = meta?.tool ?? "unknown"
   const observedExecution = meta?.executionStarted === true
   const start = observedExecution ? meta.startMs : endMs

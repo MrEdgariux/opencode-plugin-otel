@@ -1,5 +1,5 @@
 import { trace, type Context } from "@opentelemetry/api"
-import { MAX_PENDING, type HandlerContext, type SessionAgentType, type TracingState } from "./types.ts"
+import { MAX_PENDING, type HandlerContext, type ProviderUsage, type SessionAgentType, type TracingState } from "./types.ts"
 
 const MAX_SEEN_EVENTS = 10_000
 
@@ -112,6 +112,55 @@ export function isMetricEnabled(name: string, ctx: { disabledMetrics: Set<string
  */
 export function isTraceEnabled(name: string, ctx: { disabledTraces: Set<string> }): boolean {
   return !ctx.disabledTraces.has(name)
+}
+
+/**
+ * Returns `true` when `providerID` is an actual OpenCode provider ID present in
+ * the configured exclusion set. Matching is exact; model names never match.
+ */
+export function isExcludedProvider(providerID: string | undefined, ctx: { excludedProviders: Set<string> }): boolean {
+  return providerID !== undefined && ctx.excludedProviders.has(providerID)
+}
+
+function markProviderUsage(map: Map<string, ProviderUsage>, sessionID: string, providerID: string, ctx: HandlerContext): ProviderUsage {
+  const usage = map.get(sessionID) ?? { sawAllowed: false, sawExcluded: false }
+  if (isExcludedProvider(providerID, ctx)) usage.sawExcluded = true
+  else usage.sawAllowed = true
+  setBoundedMap(map, sessionID, usage)
+  return usage
+}
+
+/** Records that a session made a request to `providerID`, for exclusion-aware session handling. */
+export function markSessionProviderUsage(sessionID: string, providerID: string, ctx: HandlerContext): ProviderUsage {
+  return markProviderUsage(ctx.tracing.sessionProviders, sessionID, providerID, ctx)
+}
+
+/** Records that the session's current execution made a request to `providerID`. */
+export function markExecutionProviderUsage(sessionID: string, providerID: string, ctx: HandlerContext): ProviderUsage {
+  return markProviderUsage(ctx.tracing.executionProviders, sessionID, providerID, ctx)
+}
+
+/** Returns the allowed/excluded provider usage observed for a session, if any. */
+export function sessionProviderUsage(sessionID: string, ctx: HandlerContext): ProviderUsage | undefined {
+  return ctx.tracing.sessionProviders.get(sessionID)
+}
+
+/** Returns `true` when a session has used an excluded provider and never an allowed one. */
+export function isExcludedOnlySession(sessionID: string, ctx: HandlerContext): boolean {
+  const usage = ctx.tracing.sessionProviders.get(sessionID)
+  return usage?.sawExcluded === true && !usage.sawAllowed
+}
+
+/** Resolves the provider ID of a session's in-flight LLM request from its active step metadata. */
+export function activeProviderIDForSession(sessionID: string, ctx: HandlerContext): string | undefined {
+  const active = ctx.tracing.activeLlm.get(sessionID)
+  if (active) return active.providerID
+  let latest: { startMs: number; providerID: string } | undefined
+  for (const meta of ctx.tracing.stepMeta.values()) {
+    if (meta.sessionID !== sessionID) continue
+    if (!latest || meta.startMs >= latest.startMs) latest = meta
+  }
+  return latest?.providerID
 }
 
 /** Builds a consistent agent attribute set for OTLP logs, metrics, and spans. */

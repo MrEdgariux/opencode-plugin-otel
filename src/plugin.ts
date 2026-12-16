@@ -109,10 +109,12 @@ export async function setup(ctx: OpenCodeContext): Promise<() => Promise<void>> 
     rootContext: remoteContext ? () => remoteContext : () => ROOT_CONTEXT,
     tracing,
     tracePropagationProviders: config.tracePropagationProviders,
+    excludedProviders: config.excludedProviders,
   }
 
   if (config.disabledMetrics.size > 0) await log("info", "metrics disabled", { disabled: [...config.disabledMetrics] })
   if (config.disabledTraces.size > 0) await log("info", "traces disabled", { disabled: [...config.disabledTraces] })
+  if (config.excludedProviders.size > 0) await log("info", "providers excluded from telemetry", { excluded: [...config.excludedProviders] })
   if (!config.logsEnabled) await log("info", "OTLP log events disabled")
   if (config.capturePromptInLogs) {
     await log("info", "prompt-in-logs capture enabled - full prompt text emitted in the `prompt` attribute of user_prompt log events")

@@ -32,6 +32,7 @@ export type PluginConfig = {
   disabledMetrics: Set<string>
   disabledTraces: Set<string>
   tracePropagationProviders: Set<string>
+  excludedProviders: Set<string>
 }
 
 export function parseAttributePairs(raw: string | undefined): Record<string, string> {
@@ -79,6 +80,7 @@ export type OtelPluginOptions = {
   disabledMetrics?: string[]
   disabledTraces?: string[]
   tracePropagationProviders?: string[]
+  excludedProviders?: string[]
 }
 
 const VALID_PROTOCOLS = new Set<PluginConfig["protocol"]>(["grpc", "http/protobuf", "http/json"])
@@ -196,6 +198,13 @@ export function loadConfig(options: OtelPluginOptions = {}): PluginConfig {
       : splitList(process.env["OPENCODE_TRACE_PROPAGATION_PROVIDERS"]),
   )
 
+  const optionExcludedProviders = pickStringList(resolvedOptions.excludedProviders)
+  const excludedProviders = new Set(
+    optionExcludedProviders
+      ? normalizeList(optionExcludedProviders)
+      : splitList(process.env["OPENCODE_EXCLUDED_PROVIDERS"]),
+  )
+
   return {
     enabled: pickBoolean(resolvedOptions.enabled) ?? hasNonEmptyEnv("OPENCODE_ENABLE_TELEMETRY"),
     logsEnabled: pickBoolean(resolvedOptions.logsEnabled) ?? !hasNonEmptyEnv("OPENCODE_DISABLE_LOGS"),
@@ -218,6 +227,7 @@ export function loadConfig(options: OtelPluginOptions = {}): PluginConfig {
     disabledMetrics,
     disabledTraces,
     tracePropagationProviders,
+    excludedProviders,
   }
 }
 

@@ -79,6 +79,7 @@ describe("loadConfig", () => {
     "OPENCODE_COMBINE_REASONING_TOKENS",
     "OPENCODE_DISABLE_TRACES",
     "OPENCODE_TRACE_PROPAGATION_PROVIDERS",
+    "OPENCODE_EXCLUDED_PROVIDERS",
     "OTEL_EXPORTER_OTLP_HEADERS",
     "OTEL_RESOURCE_ATTRIBUTES",
     "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
@@ -360,6 +361,20 @@ describe("loadConfig", () => {
     process.env["OPENCODE_TRACE_PROPAGATION_PROVIDERS"] = " company-litellm , vllm "
     expect(loadConfig().tracePropagationProviders).toEqual(new Set(["company-litellm", "vllm"]))
   })
+
+  test("excludedProviders is empty when unset", () => {
+    expect(loadConfig().excludedProviders).toEqual(new Set())
+  })
+
+  test("parses a single excluded provider ID", () => {
+    process.env["OPENCODE_EXCLUDED_PROVIDERS"] = "openrouter"
+    expect(loadConfig().excludedProviders).toEqual(new Set(["openrouter"]))
+  })
+
+  test("parses multiple excluded provider IDs with trimming", () => {
+    process.env["OPENCODE_EXCLUDED_PROVIDERS"] = " openrouter , company-litellm ,"
+    expect(loadConfig().excludedProviders).toEqual(new Set(["openrouter", "company-litellm"]))
+  })
 })
 
 describe("loadConfig options", () => {
@@ -377,6 +392,7 @@ describe("loadConfig options", () => {
     "OPENCODE_DISABLE_LOGS",
     "OPENCODE_DISABLE_TRACES",
     "OPENCODE_TRACE_PROPAGATION_PROVIDERS",
+    "OPENCODE_EXCLUDED_PROVIDERS",
     "OTEL_EXPORTER_OTLP_HEADERS",
     "OTEL_RESOURCE_ATTRIBUTES",
     "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
@@ -486,6 +502,17 @@ describe("loadConfig options", () => {
   test("option disabledTraces array trims and lowercases entries", () => {
     const { disabledTraces } = loadConfig({ disabledTraces: [" LLM ", "Tool"] })
     expect(disabledTraces).toEqual(new Set(["llm", "tool"]))
+  })
+
+  test("option excludedProviders overrides the env var", () => {
+    process.env["OPENCODE_EXCLUDED_PROVIDERS"] = "openrouter"
+    const { excludedProviders } = loadConfig({ excludedProviders: [" company-litellm ", "vllm"] })
+    expect(excludedProviders).toEqual(new Set(["company-litellm", "vllm"]))
+  })
+
+  test("empty option excludedProviders clears the env var", () => {
+    process.env["OPENCODE_EXCLUDED_PROVIDERS"] = "openrouter"
+    expect(loadConfig({ excludedProviders: [] }).excludedProviders).toEqual(new Set())
   })
 
   test("option tracePropagationProviders overrides the env var", () => {

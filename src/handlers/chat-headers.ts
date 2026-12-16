@@ -2,7 +2,7 @@ import { SpanKind, type Span } from "@opentelemetry/api"
 import { AGENT_NAME, INPUT_MIME_TYPE, INPUT_VALUE, LLM_INPUT_MESSAGES, LLM_MODEL_NAME, LLM_PROVIDER, MimeType, OpenInferenceSpanKind, SemanticConventions, SESSION_ID } from "@arizeai/openinference-semantic-conventions"
 import type { HandlerContext } from "../types.ts"
 import { injectTraceContext } from "../trace-context.ts"
-import { genAiProviderName, isTraceEnabled, resolveRunContext, setBoundedMap } from "../util.ts"
+import { genAiProviderName, isExcludedProvider, isTraceEnabled, markExecutionProviderUsage, markSessionProviderUsage, resolveRunContext, setBoundedMap } from "../util.ts"
 
 /** The `session.hook("model.request", ...)` event shape consumed by this handler. */
 export type ModelRequestEvent = {
@@ -32,6 +32,10 @@ function textParts(parts: readonly unknown[]): string {
 
 /** Stores a bounded text-only preview of the primary model-visible request. */
 export function captureModelContext(event: ModelVisibleContextEvent, ctx: HandlerContext): void {
+  if (isExcludedProvider(event.model.providerID, ctx)) {
+    ctx.tracing.modelContexts.delete(event.sessionID)
+    return
+  }
   const entries = [
     ...event.system.slice(-2).map((part) => ({ role: "system", content: textParts([part]) })),
     ...event.messages.slice(-12).map((message) => ({ role: message.role, content: textParts(message.content) })),
@@ -55,6 +59,7 @@ export function applyModelContext(
   ctx: HandlerContext,
   retain = false,
 ): void {
+  if (isExcludedProvider(model.providerID, ctx)) return
   const snapshot = ctx.tracing.modelContexts.get(sessionID)
   if (!snapshot || snapshot.agent !== agent || snapshot.providerID !== model.providerID || snapshot.modelID !== model.id) return
   span.setAttributes({
@@ -68,6 +73,12 @@ export function applyModelContext(
 export async function handleModelRequest(event: ModelRequestEvent, ctx: HandlerContext): Promise<void> {
   if (event.kind !== "primary") return
   const providerID = event.model.providerID
+  markSessionProviderUsage(event.sessionID, providerID, ctx)
+  markExecutionProviderUsage(event.sessionID, providerID, ctx)
+  if (isExcludedProvider(providerID, ctx)) {
+    ctx.tracing.modelContexts.delete(event.sessionID)
+    return
+  }
   const propagate = ctx.tracePropagationProviders.has(providerID) || ctx.tracePropagationProviders.has("*")
   if (!propagate && !ctx.tracing.modelContexts.has(event.sessionID)) return
   if (!isTraceEnabled("llm", ctx)) return
