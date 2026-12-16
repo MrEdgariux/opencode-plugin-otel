@@ -29,6 +29,7 @@ An [opencode](https://opencode.ai) plugin that exports telemetry via OpenTelemet
   - [Disabling specific metrics](#disabling-specific-metrics)
   - [Disabling OTLP logs (`OPENCODE_DISABLE_LOGS`)](#disabling-otlp-logs)
   - [Disabling traces (`OPENCODE_DISABLE_TRACES`)](#disabling-traces)
+  - [Excluding providers from telemetry](#excluding-providers-from-telemetry)
   - [SigNoz example](#signoz-example)
   - [Datadog example](#datadog-example)
   - [Honeycomb example](#honeycomb-example)
@@ -120,6 +121,43 @@ OpenCode V2 discovers this directory automatically. On OpenCode `2.0.1`, a
 `plugins` package entry pointing directly to an absolute `.ts` file is rejected;
 the package loader expects a directory.
 
+### Installing this fork (provider exclusion)
+
+This fork adds [`OPENCODE_EXCLUDED_PROVIDERS`](#excluding-providers-from-telemetry)
+support and is not published to npm under this name. Install it directly from
+GitHub by cloning the fork and loading its TypeScript source through a plugin
+directory (the same local-development method described above):
+
+```bash
+git clone https://github.com/MrEdgariux/opencode-plugin-otel.git
+cd opencode-plugin-otel
+bun install
+```
+
+For all projects, create `~/.config/opencode/plugins/otel/index.ts` (that is
+`C:\Users\<you>\.config\opencode\plugins\otel\index.ts` on Windows) with an
+absolute path to the clone — use forward slashes in the import on Windows:
+
+```ts
+export { default } from "/path/to/opencode-plugin-otel/src/index.ts"
+```
+
+For a single project, create `.opencode/plugins/otel/index.ts` inside that
+project instead. Then configure the plugin as usual in
+`~/.config/opencode/opencode.json` (or with environment variables), for
+example:
+
+```bash
+export OPENCODE_ENABLE_TELEMETRY=1
+export OPENCODE_EXCLUDED_PROVIDERS=openrouter
+```
+
+Remove `@devtheops/opencode-plugin-otel` from your `plugins` list if you were
+using the upstream npm package: loading both packages in one process makes
+their telemetry configurations conflict (the fork recognizes
+`excludedProviders`, the upstream package does not), and the second setup
+fails. To update the fork in place, run `git pull` in the clone.
+
 ## Configuration
 
 The plugin reads its settings from `OPENCODE_*` environment variables and/or from inline [plugin options](#plugin-options-opencodejson) in `opencode.json`. When both are present, an option wins over the matching environment variable, which wins over the built-in default.
@@ -155,6 +193,7 @@ The environment variables (set them in your shell profile — `~/.zshrc`, `~/.ba
 | `OPENCODE_TRACEPARENT` | *(unset)* | W3C [`traceparent`](https://www.w3.org/TR/trace-context/#traceparent-header) string. When set, all spans are parented under this remote context so opencode traces nest inside a caller's trace (e.g. a CI job). Invalid values are logged and ignored. Note: with the default `ParentBased` sampler, a value with the sampled flag off (`...-00`) suppresses all trace export. |
 | `OPENCODE_TRACESTATE` | *(unset)* | W3C [`tracestate`](https://www.w3.org/TR/trace-context/#tracestate-header) string, parsed alongside `OPENCODE_TRACEPARENT` and attached to the remote parent context. Ignored unless a valid `OPENCODE_TRACEPARENT` is also set. |
 | `OPENCODE_TRACE_PROPAGATION_PROVIDERS` | *(unset)* | Comma-separated opencode provider IDs that receive W3C `traceparent` and `tracestate` headers on LLM requests. Use `*` to explicitly enable every provider. |
+| `OPENCODE_EXCLUDED_PROVIDERS` | *(unset)* | Comma-separated opencode provider IDs whose requests are excluded from all telemetry (spans, logs, and metrics) before export, e.g. `openrouter`. Matching is by provider ID, not model name. See [Excluding providers](#excluding-providers-from-telemetry) |
 
 Prompt logging remains disabled by default. Enable it only when the configured telemetry destination is trusted to receive potentially sensitive prompt contents.
 
@@ -206,6 +245,7 @@ Option keys mirror the resolved config and map to the environment variables:
 | `disabledMetrics` | `OPENCODE_DISABLE_METRICS` (array, not a comma string) |
 | `disabledTraces` | `OPENCODE_DISABLE_TRACES` (array, not a comma string) |
 | `tracePropagationProviders` | `OPENCODE_TRACE_PROPAGATION_PROVIDERS` (array, not a comma string) |
+| `excludedProviders` | `OPENCODE_EXCLUDED_PROVIDERS` (array, not a comma string) |
 
 > **Security note:** `opencode.json` is frequently committed to version control. Keep secrets such as `otlpHeaders` in an environment variable or an opencode `{env:VAR}` substitution (e.g. `"otlpHeaders": "{env:OTEL_HEADERS}"`) rather than inline.
 
@@ -358,6 +398,73 @@ export OPENCODE_DISABLE_TRACES="all"
 ```
 
 Accepted explicit "disable all traces" values are `all`, `*`, `true`, and `1`.
+
+### Excluding providers from telemetry
+
+Use `OPENCODE_EXCLUDED_PROVIDERS` to keep requests made through specific
+providers out of telemetry entirely. Excluded steps produce no spans, log
+events, or metrics — nothing reaches the exporter for them, including token,
+cost, and cache counts, prompt/output text, tool inputs and results, commit
+detection, retries, and permission decisions made by that step. Model-context
+capture and W3C trace propagation are also disabled for excluded providers;
+exclusion wins when a provider appears in both settings.
+
+```bash
+# Equivalent plugin option: "excludedProviders": ["openrouter"]
+export OPENCODE_EXCLUDED_PROVIDERS=openrouter
+
+# Multiple providers
+export OPENCODE_EXCLUDED_PROVIDERS="openrouter,company-litellm"
+```
+
+Values are **opencode provider IDs** — the built-in IDs (`openrouter`,
+`anthropic`, …) and custom IDs configured under the `provider` key in
+`opencode.json` — never model names or model IDs. `openrouter/some-model`
+will not match; use `openrouter`. Whitespace around entries is trimmed and
+matching is exact. When the variable is unset (or the option is an empty
+array), behavior is unchanged.
+
+Attribution is per LLM step, so sessions that switch providers are handled
+step by step: steps through allowed providers still emit their spans, logs,
+and metrics in full. Two consequences worth knowing:
+
+- The run (session) span and the `user_prompt` log are created before the
+  first step reveals the provider. When any providers are excluded, prompt
+  attributes are attached to the run span only at execution end, and
+  `user_prompt` logs are deferred until the execution's provider is known.
+  An execution that only ever used excluded providers exports neither; an
+  execution with at least one allowed step (or no observed step) keeps the
+  existing behavior.
+- `session.usage.updated` reports cumulative per-session totals with no
+  provider breakdown, so once a session has used an excluded provider its
+  session totals (`session.idle` log, `session.token.total` /
+  `session.cost.total` histograms, and run-span totals) fall back to summing
+  the allowed steps only, instead of the cumulative sample. Sessions that
+  only used excluded providers emit no idle totals at all.
+
+Filtering limitations:
+
+- `session.created` (and `session.count` / `subtask.count` at creation) are
+  emitted when a session is created, before any provider is known. The
+  `model` attribute is omitted when its provider is excluded, but session
+  existence, agent, and project attributes are still exported for
+  excluded-only sessions.
+- Events that cannot be attributed to a step — for example when the plugin
+  subscribed after a step started, or a tool/permission event arrives with no
+  in-flight step — keep the existing behavior and are not filtered.
+- The `session.duration` histogram for a mixed-provider session is
+  wall-clock time since session creation and therefore includes intervals
+  spent on excluded providers.
+- Opt-in model-context capture for an *allowed* request includes the
+  conversation history sent to that provider, which may contain text
+  originally sent to an excluded provider in an earlier turn of the same
+  session. That text is part of the allowed request.
+- If a parent run or dispatch tool span is discarded because its execution
+  only used excluded providers, an allowed child/subagent span may be left
+  referencing a parent span ID that was never exported.
+- A prompt that is enqueued but whose execution never starts is not emitted
+  as a `user_prompt` log while providers are excluded, rather than emitting
+  it unattributed.
 
 ### SigNoz example
 
